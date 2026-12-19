@@ -1,0 +1,1528 @@
+{
+  "info": {
+    "_postman_id": "6f24b0a5-d9ff-461e-8b47-a13e87ba1167",
+    "name": "API de Controle de Estoque — v1",
+    "description": "Collection alinhada a `openapi/openapi.yaml` para testar a API de Controle de Estoque v1 localmente.\n\n**Como usar**\n1. Suba a API: `docker compose up --build` → `http://127.0.0.1:3000` (Swagger em `/docs`, OpenAPI JSON em `/docs-json`).\n2. Importe este arquivo no Postman (**Import → Files**) ou rode com Newman: `npx newman run postman/api-controle-estoque.postman_collection.json`.\n3. Execute na ordem (Collection Runner ou envio sequencial). A pasta **1. Fluxo principal** gera SKU e chaves novos a cada execução; as pastas **2. Idempotência** e **3. Validações e erros** reutilizam `productId`, `sku`, `createKey`, `entryKey`, `purchaseKey` e `duplicateKey`.\n\n**O que os scripts verificam**\n- Status HTTP e formato dos corpos (Produto, Saldo e envelope de erro `{ code, message, details? }`).\n- `X-Request-Id` sempre UUID v4; ausência de stack, SQL ou credenciais nas respostas.\n- Replays com `Idempotency-Replayed: true`, conflitos `409 IDEMPOTENCY_KEY_REUSED` e rejeições persistidas (`409`, `422`).\n\nO contrato `openapi/openapi.yaml` também pode ser importado diretamente no Postman (**Import → File**) para gerar uma collection a partir do OpenAPI.",
+    "schema": "https://schema.getpostman.com/json/collection/v2.1.0/collection.json"
+  },
+  "item": [
+    {
+      "name": "1. Fluxo principal",
+      "description": "Caminho feliz: criar produto → consultar saldo → entrada → compra → consultar saldo. Rode primeiro; as próximas pastas dependem das variáveis geradas aqui.",
+      "item": [
+        {
+          "name": "1.1 Criar produto",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "Idempotency-Key",
+                "value": "{{createKey}}"
+              }
+            ],
+            "url": "{{baseUrl}}/v1/products",
+            "description": "Gera SKU e Idempotency-Key novos a cada execução, cria o produto com saldo 0 e salva `productId`, `createdSku`, `createKey` e `createRequestId` nas variáveis da coleção. SKU normalizado (trim + comparação sem caixa); o texto original é preservado na resposta.",
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"sku\": \"{{sku}}\"\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "response": [],
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "// Gera SKU e Idempotency-Key novos para permitir repetir a coleção sem resetar o banco.",
+                  "const stamp = pm.variables.replaceIn('{{$timestamp}}');",
+                  "const rand = String(Math.floor(Math.random() * 100000)).padStart(5, '0');",
+                  "const sku = 'DEMO-' + stamp + '-' + rand;",
+                  "pm.collectionVariables.set('sku', sku);",
+                  "pm.collectionVariables.set('skuLower', sku.toLowerCase());",
+                  "pm.collectionVariables.set('createKey', pm.variables.replaceIn('{{$guid}}'));"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('1.1 status 201 Created', function () {",
+                  "  pm.response.to.have.status(201);",
+                  "});",
+                  "",
+                  "pm.test('1.1 primeira execução não é replay', function () {",
+                  "  pm.expect(pm.response.headers.get('Idempotency-Replayed')).to.be.oneOf([null, undefined]);",
+                  "});",
+                  "",
+                  "pm.test('1.1 corpo segue ProductResponseDto', function () {",
+                  "  const body = pm.response.json();",
+                  "  pm.expect(body).to.have.all.keys('id', 'sku', 'stock', 'createdAt');",
+                  "  pm.expect(body.id).to.match(/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i);",
+                  "  pm.expect(body.sku).to.eql(pm.collectionVariables.get('sku'));",
+                  "  pm.expect(body.stock).to.eql(0);",
+                  "  pm.expect(Number.isNaN(Date.parse(body.createdAt))).to.be.false;",
+                  "  pm.collectionVariables.set('productId', body.id);",
+                  "  pm.collectionVariables.set('createdSku', body.sku);",
+                  "  pm.collectionVariables.set('createRequestId', pm.response.headers.get('X-Request-Id'));",
+                  "});"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "1.2 Consultar saldo inicial",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": "{{baseUrl}}/v1/products/{{productId}}/stock",
+            "description": "Consulta o saldo do produto criado em 1.1; deve responder 200 com saldo 0 e `Cache-Control: no-store`."
+          },
+          "response": [],
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('1.2 status 200 OK', function () {",
+                  "  pm.response.to.have.status(200);",
+                  "});",
+                  "",
+                  "pm.test('1.2 Cache-Control no-store', function () {",
+                  "  pm.expect(pm.response.headers.get('Cache-Control')).to.include('no-store');",
+                  "});",
+                  "",
+                  "pm.test('1.2 saldo inicial 0 e SKU preservado', function () {",
+                  "  const body = pm.response.json();",
+                  "  pm.expect(body).to.have.all.keys('productId', 'sku', 'stock');",
+                  "  pm.expect(body.productId).to.eql(pm.collectionVariables.get('productId'));",
+                  "  pm.expect(body.sku).to.eql(pm.collectionVariables.get('createdSku'));",
+                  "  pm.expect(body.stock).to.eql(0);",
+                  "});"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "1.3 Registrar entrada de 10 unidades",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "Idempotency-Key",
+                "value": "{{entryKey}}"
+              }
+            ],
+            "url": "{{baseUrl}}/v1/products/{{productId}}/entries",
+            "description": "Gera a chave `entryKey` e registra uma entrada de 10 unidades. O saldo deve ir de 0 para 10.",
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"quantity\": 10\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "response": [],
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.collectionVariables.set('entryKey', pm.variables.replaceIn('{{$guid}}'));"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('1.3 status 200 OK', function () {",
+                  "  pm.response.to.have.status(200);",
+                  "});",
+                  "",
+                  "pm.test('1.3 primeira execução não é replay', function () {",
+                  "  pm.expect(pm.response.headers.get('Idempotency-Replayed')).to.be.oneOf([null, undefined]);",
+                  "});",
+                  "",
+                  "pm.test('1.3 entrada soma 10 ao saldo', function () {",
+                  "  const body = pm.response.json();",
+                  "  pm.expect(body).to.have.all.keys('productId', 'sku', 'stock');",
+                  "  pm.expect(body.productId).to.eql(pm.collectionVariables.get('productId'));",
+                  "  pm.expect(body.sku).to.eql(pm.collectionVariables.get('createdSku'));",
+                  "  pm.expect(body.stock).to.eql(10);",
+                  "});"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "1.4 Registrar compra de 3 unidades",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "Idempotency-Key",
+                "value": "{{purchaseKey}}"
+              }
+            ],
+            "url": "{{baseUrl}}/v1/products/{{productId}}/purchases",
+            "description": "Gera a chave `purchaseKey` e registra uma compra de 3 unidades. O saldo deve ir de 10 para 7.",
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"quantity\": 3\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "response": [],
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.collectionVariables.set('purchaseKey', pm.variables.replaceIn('{{$guid}}'));"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('1.4 status 200 OK', function () {",
+                  "  pm.response.to.have.status(200);",
+                  "});",
+                  "",
+                  "pm.test('1.4 primeira execução não é replay', function () {",
+                  "  pm.expect(pm.response.headers.get('Idempotency-Replayed')).to.be.oneOf([null, undefined]);",
+                  "});",
+                  "",
+                  "pm.test('1.4 compra baixa 3 e deixa saldo 7', function () {",
+                  "  const body = pm.response.json();",
+                  "  pm.expect(body).to.have.all.keys('productId', 'sku', 'stock');",
+                  "  pm.expect(body.productId).to.eql(pm.collectionVariables.get('productId'));",
+                  "  pm.expect(body.sku).to.eql(pm.collectionVariables.get('createdSku'));",
+                  "  pm.expect(body.stock).to.eql(7);",
+                  "});"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "1.5 Consultar saldo final",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": "{{baseUrl}}/v1/products/{{productId}}/stock",
+            "description": "Confirma o saldo 7 após entrada e compra."
+          },
+          "response": [],
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('1.5 status 200 OK', function () {",
+                  "  pm.response.to.have.status(200);",
+                  "});",
+                  "",
+                  "pm.test('1.5 Cache-Control no-store', function () {",
+                  "  pm.expect(pm.response.headers.get('Cache-Control')).to.include('no-store');",
+                  "});",
+                  "",
+                  "pm.test('1.5 saldo final 7', function () {",
+                  "  const body = pm.response.json();",
+                  "  pm.expect(body).to.have.all.keys('productId', 'sku', 'stock');",
+                  "  pm.expect(body.productId).to.eql(pm.collectionVariables.get('productId'));",
+                  "  pm.expect(body.sku).to.eql(pm.collectionVariables.get('createdSku'));",
+                  "  pm.expect(body.stock).to.eql(7);",
+                  "});"
+                ]
+              }
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "name": "2. Idempotência e rejeições persistidas",
+      "description": "Replays com a mesma chave/corpo, conflitos de chave com conteúdo ou operação diferente e reprodução de rejeições persistidas, inclusive após o saldo mudar.",
+      "item": [
+        {
+          "name": "2.1 Replay da criação (mesma chave e mesmo SKU)",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "Idempotency-Key",
+                "value": "{{createKey}}"
+              }
+            ],
+            "url": "{{baseUrl}}/v1/products",
+            "description": "Repete exatamente a requisição 1.1 com a mesma `Idempotency-Key` e o mesmo corpo. Deve devolver o 201 original com `Idempotency-Replayed: true` e sem criar outro produto.",
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"sku\": \"{{sku}}\"\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "response": [],
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('2.1 replay devolve 201 original', function () {",
+                  "  pm.response.to.have.status(201);",
+                  "});",
+                  "",
+                  "pm.test('2.1 cabeçalho Idempotency-Replayed: true', function () {",
+                  "  pm.expect(pm.response.headers.get('Idempotency-Replayed')).to.eql('true');",
+                  "});",
+                  "",
+                  "pm.test('2.1 mesmo produto, sem duplicar', function () {",
+                  "  const body = pm.response.json();",
+                  "  pm.expect(body).to.have.all.keys('id', 'sku', 'stock', 'createdAt');",
+                  "  pm.expect(body.id).to.eql(pm.collectionVariables.get('productId'));",
+                  "  pm.expect(body.sku).to.eql(pm.collectionVariables.get('createdSku'));",
+                  "  pm.expect(body.stock).to.eql(0);",
+                  "});",
+                  "",
+                  "pm.test('2.1 X-Request-Id é novo a cada requisição', function () {",
+                  "  pm.expect(pm.response.headers.get('X-Request-Id')).to.not.eql(",
+                  "    pm.collectionVariables.get('createRequestId'),",
+                  "  );",
+                  "});"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "2.2 Conflito: mesma chave de criação com outro SKU",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "Idempotency-Key",
+                "value": "{{createKey}}"
+              }
+            ],
+            "url": "{{baseUrl}}/v1/products",
+            "description": "Reutiliza `createKey` com outro conteúdo. Deve retornar 409 `IDEMPOTENCY_KEY_REUSED` sem efeito.",
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"sku\": \"{{sku}}-OUTRO\"\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "response": [],
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('2.2 status 409 Conflict', function () {",
+                  "  pm.response.to.have.status(409);",
+                  "});",
+                  "",
+                  "pm.test('2.2 código IDEMPOTENCY_KEY_REUSED', function () {",
+                  "  pm.expect(pm.response.json().code).to.eql('IDEMPOTENCY_KEY_REUSED');",
+                  "});",
+                  "",
+                  "pm.test('2.2 conflito não é replay', function () {",
+                  "  pm.expect(pm.response.headers.get('Idempotency-Replayed')).to.be.oneOf([null, undefined]);",
+                  "});"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "2.3 Replay da entrada (não soma de novo)",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "Idempotency-Key",
+                "value": "{{entryKey}}"
+              }
+            ],
+            "url": "{{baseUrl}}/v1/products/{{productId}}/entries",
+            "description": "Repete a entrada de 10 unidades com a mesma `entryKey`. O saldo deve continuar 10, não 20.",
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"quantity\": 10\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "response": [],
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('2.3 replay devolve 200 original', function () {",
+                  "  pm.response.to.have.status(200);",
+                  "});",
+                  "",
+                  "pm.test('2.3 cabeçalho Idempotency-Replayed: true', function () {",
+                  "  pm.expect(pm.response.headers.get('Idempotency-Replayed')).to.eql('true');",
+                  "});",
+                  "",
+                  "pm.test('2.3 saldo continua 10 (não soma de novo)', function () {",
+                  "  const body = pm.response.json();",
+                  "  pm.expect(body).to.have.all.keys('productId', 'sku', 'stock');",
+                  "  pm.expect(body.productId).to.eql(pm.collectionVariables.get('productId'));",
+                  "  pm.expect(body.sku).to.eql(pm.collectionVariables.get('createdSku'));",
+                  "  pm.expect(body.stock).to.eql(10);",
+                  "});"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "2.4 Conflito: mesma chave de entrada com outra quantidade",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "Idempotency-Key",
+                "value": "{{entryKey}}"
+              }
+            ],
+            "url": "{{baseUrl}}/v1/products/{{productId}}/entries",
+            "description": "Reutiliza `entryKey` com quantidade diferente; deve retornar 409 `IDEMPOTENCY_KEY_REUSED`.",
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"quantity\": 11\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "response": [],
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('2.4 status 409 Conflict', function () {",
+                  "  pm.response.to.have.status(409);",
+                  "});",
+                  "",
+                  "pm.test('2.4 código IDEMPOTENCY_KEY_REUSED', function () {",
+                  "  pm.expect(pm.response.json().code).to.eql('IDEMPOTENCY_KEY_REUSED');",
+                  "});",
+                  "",
+                  "pm.test('2.4 conflito não é replay', function () {",
+                  "  pm.expect(pm.response.headers.get('Idempotency-Replayed')).to.be.oneOf([null, undefined]);",
+                  "});"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "2.5 Replay da compra (não baixa de novo)",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "Idempotency-Key",
+                "value": "{{purchaseKey}}"
+              }
+            ],
+            "url": "{{baseUrl}}/v1/products/{{productId}}/purchases",
+            "description": "Repete a compra de 3 unidades com a mesma `purchaseKey`. O saldo deve continuar 7, não 4.",
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"quantity\": 3\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "response": [],
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('2.5 replay devolve 200 original', function () {",
+                  "  pm.response.to.have.status(200);",
+                  "});",
+                  "",
+                  "pm.test('2.5 cabeçalho Idempotency-Replayed: true', function () {",
+                  "  pm.expect(pm.response.headers.get('Idempotency-Replayed')).to.eql('true');",
+                  "});",
+                  "",
+                  "pm.test('2.5 saldo continua 7 (não baixa de novo)', function () {",
+                  "  const body = pm.response.json();",
+                  "  pm.expect(body).to.have.all.keys('productId', 'sku', 'stock');",
+                  "  pm.expect(body.productId).to.eql(pm.collectionVariables.get('productId'));",
+                  "  pm.expect(body.sku).to.eql(pm.collectionVariables.get('createdSku'));",
+                  "  pm.expect(body.stock).to.eql(7);",
+                  "});"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "2.6 Conflito: mesma chave de compra com outra quantidade",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "Idempotency-Key",
+                "value": "{{purchaseKey}}"
+              }
+            ],
+            "url": "{{baseUrl}}/v1/products/{{productId}}/purchases",
+            "description": "Reutiliza `purchaseKey` com quantidade diferente; deve retornar 409 `IDEMPOTENCY_KEY_REUSED`.",
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"quantity\": 4\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "response": [],
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('2.6 status 409 Conflict', function () {",
+                  "  pm.response.to.have.status(409);",
+                  "});",
+                  "",
+                  "pm.test('2.6 código IDEMPOTENCY_KEY_REUSED', function () {",
+                  "  pm.expect(pm.response.json().code).to.eql('IDEMPOTENCY_KEY_REUSED');",
+                  "});",
+                  "",
+                  "pm.test('2.6 conflito não é replay', function () {",
+                  "  pm.expect(pm.response.headers.get('Idempotency-Replayed')).to.be.oneOf([null, undefined]);",
+                  "});"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "2.7 Conflito: mesma chave usada em outra operação",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "Idempotency-Key",
+                "value": "{{entryKey}}"
+              }
+            ],
+            "url": "{{baseUrl}}/v1/products/{{productId}}/purchases",
+            "description": "Usa `entryKey` (originalmente de `POST .../entries`) em `POST .../purchases`. A chave vale para qualquer operação; conteúdo/operação diferente retorna 409 `IDEMPOTENCY_KEY_REUSED`.",
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"quantity\": 10\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "response": [],
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('2.7 status 409 Conflict', function () {",
+                  "  pm.response.to.have.status(409);",
+                  "});",
+                  "",
+                  "pm.test('2.7 código IDEMPOTENCY_KEY_REUSED', function () {",
+                  "  pm.expect(pm.response.json().code).to.eql('IDEMPOTENCY_KEY_REUSED');",
+                  "});",
+                  "",
+                  "pm.test('2.7 conflito não é replay', function () {",
+                  "  pm.expect(pm.response.headers.get('Idempotency-Replayed')).to.be.oneOf([null, undefined]);",
+                  "});"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "2.8 Compra sem saldo (rejeição 422 persistida)",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "Idempotency-Key",
+                "value": "{{insufficientKey}}"
+              }
+            ],
+            "url": "{{baseUrl}}/v1/products/{{productId}}/purchases",
+            "description": "Gera `insufficientKey` e tenta comprar 999 unidades com saldo 7. Deve retornar 422 `INSUFFICIENT_STOCK`; a rejeição fica persistida para replay.",
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"quantity\": 999\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "response": [],
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.collectionVariables.set('insufficientKey', pm.variables.replaceIn('{{$guid}}'));"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('2.8 status 422 Unprocessable Entity', function () {",
+                  "  pm.response.to.have.status(422);",
+                  "});",
+                  "",
+                  "pm.test('2.8 código INSUFFICIENT_STOCK', function () {",
+                  "  const body = pm.response.json();",
+                  "  pm.expect(body).to.have.all.keys('code', 'message');",
+                  "  pm.expect(body.code).to.eql('INSUFFICIENT_STOCK');",
+                  "});",
+                  "",
+                  "pm.test('2.8 primeira execução não é replay', function () {",
+                  "  pm.expect(pm.response.headers.get('Idempotency-Replayed')).to.be.oneOf([null, undefined]);",
+                  "});"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "2.9 Registrar entrada de 1000 unidades (muda o estado)",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "Idempotency-Key",
+                "value": "{{$guid}}"
+              }
+            ],
+            "url": "{{baseUrl}}/v1/products/{{productId}}/entries",
+            "description": "Com saldo 7, registra entrada de 1000 unidades (nova chave dinâmica) e eleva o saldo para 1007. Prepara a prova de que a rejeição 422 de 2.8 continua sendo reproduzida mesmo após o estado mudar.",
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"quantity\": 1000\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "response": [],
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('2.9 status 200 OK', function () {",
+                  "  pm.response.to.have.status(200);",
+                  "});",
+                  "",
+                  "pm.test('2.9 saldo passa de 7 para 1007', function () {",
+                  "  const body = pm.response.json();",
+                  "  pm.expect(body).to.have.all.keys('productId', 'sku', 'stock');",
+                  "  pm.expect(body.productId).to.eql(pm.collectionVariables.get('productId'));",
+                  "  pm.expect(body.stock).to.eql(1007);",
+                  "});"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "2.10 Replay da rejeição 422 após mudança de estado",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "Idempotency-Key",
+                "value": "{{insufficientKey}}"
+              }
+            ],
+            "url": "{{baseUrl}}/v1/products/{{productId}}/purchases",
+            "description": "Repete exatamente 2.8 com `insufficientKey` e quantidade 999. Agora o saldo é 1007 (suficiente), mas a resposta persistida de 2.8 deve ser reproduzida: 422 `INSUFFICIENT_STOCK` com `Idempotency-Replayed: true`, sem executar a compra.",
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"quantity\": 999\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "response": [],
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('2.10 replay persiste o 422 original', function () {",
+                  "  pm.response.to.have.status(422);",
+                  "});",
+                  "",
+                  "pm.test('2.10 cabeçalho Idempotency-Replayed: true', function () {",
+                  "  pm.expect(pm.response.headers.get('Idempotency-Replayed')).to.eql('true');",
+                  "});",
+                  "",
+                  "pm.test('2.10 código INSUFFICIENT_STOCK', function () {",
+                  "  pm.expect(pm.response.json().code).to.eql('INSUFFICIENT_STOCK');",
+                  "});"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "2.11 Consultar saldo após replay da rejeição",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": "{{baseUrl}}/v1/products/{{productId}}/stock",
+            "description": "O replay da rejeição não pode ter efeito: o saldo deve permanecer 1007."
+          },
+          "response": [],
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('2.11 status 200 OK', function () {",
+                  "  pm.response.to.have.status(200);",
+                  "});",
+                  "",
+                  "pm.test('2.11 saldo permanece 1007', function () {",
+                  "  const body = pm.response.json();",
+                  "  pm.expect(body.productId).to.eql(pm.collectionVariables.get('productId'));",
+                  "  pm.expect(body.sku).to.eql(pm.collectionVariables.get('createdSku'));",
+                  "  pm.expect(body.stock).to.eql(1007);",
+                  "});"
+                ]
+              }
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "name": "3. Validações e erros",
+      "description": "Casos de borda de contrato e validação: SKU duplicado/inválido, cabeçalhos, quantidade, Content-Type, JSON malformado, UUID, produto/rota inexistentes e limite de saldo.",
+      "item": [
+        {
+          "name": "3.1 SKU duplicado normalizado (nova chave)",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "Idempotency-Key",
+                "value": "{{duplicateKey}}"
+              }
+            ],
+            "url": "{{baseUrl}}/v1/products",
+            "description": "Envia o mesmo SKU de 1.1 em minúsculas e com espaços externos usando uma nova chave (`duplicateKey`). A normalização trim + caixa encontra o produto existente: 409 `SKU_ALREADY_EXISTS`.",
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"sku\": \"   {{skuLower}}   \"\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "response": [],
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.collectionVariables.set('duplicateKey', pm.variables.replaceIn('{{$guid}}'));"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('3.1 status 409 Conflict', function () {",
+                  "  pm.response.to.have.status(409);",
+                  "});",
+                  "",
+                  "pm.test('3.1 código SKU_ALREADY_EXISTS', function () {",
+                  "  pm.expect(pm.response.json().code).to.eql('SKU_ALREADY_EXISTS');",
+                  "});",
+                  "",
+                  "pm.test('3.1 primeira execução não é replay', function () {",
+                  "  pm.expect(pm.response.headers.get('Idempotency-Replayed')).to.be.oneOf([null, undefined]);",
+                  "});"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "3.2 Replay da rejeição 409 SKU_ALREADY_EXISTS",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "Idempotency-Key",
+                "value": "{{duplicateKey}}"
+              }
+            ],
+            "url": "{{baseUrl}}/v1/products",
+            "description": "Repete 3.1 com a mesma `duplicateKey` e o mesmo corpo. Rejeições de negócio persistidas também são reproduzidas: 409 `SKU_ALREADY_EXISTS` com `Idempotency-Replayed: true`.",
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"sku\": \"   {{skuLower}}   \"\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "response": [],
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('3.2 status 409 Conflict', function () {",
+                  "  pm.response.to.have.status(409);",
+                  "});",
+                  "",
+                  "pm.test('3.2 cabeçalho Idempotency-Replayed: true', function () {",
+                  "  pm.expect(pm.response.headers.get('Idempotency-Replayed')).to.eql('true');",
+                  "});",
+                  "",
+                  "pm.test('3.2 código SKU_ALREADY_EXISTS', function () {",
+                  "  pm.expect(pm.response.json().code).to.eql('SKU_ALREADY_EXISTS');",
+                  "});"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "3.3 SKU vazio (400)",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "Idempotency-Key",
+                "value": "{{$guid}}"
+              }
+            ],
+            "url": "{{baseUrl}}/v1/products",
+            "description": "SKU só com espaços é rejeitado com 400 `VALIDATION_ERROR` e `details[].field = sku`.",
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"sku\": \"   \"\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "response": [],
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('3.3 status 400 Bad Request', function () {",
+                  "  pm.response.to.have.status(400);",
+                  "});",
+                  "",
+                  "pm.test('3.3 código VALIDATION_ERROR com detalhe do campo sku', function () {",
+                  "  const body = pm.response.json();",
+                  "  pm.expect(body.code).to.eql('VALIDATION_ERROR');",
+                  "  pm.expect(body.details).to.be.an('array');",
+                  "  pm.expect(body.details.some(function (detail) {",
+                  "    return detail.field === 'sku' && typeof detail.issue === 'string' && detail.issue.length > 0;",
+                  "  })).to.be.true;",
+                  "});"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "3.4 Sem Idempotency-Key (400)",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": "{{baseUrl}}/v1/products",
+            "description": "Toda escrita exige `Idempotency-Key`; a ausência retorna 400 `VALIDATION_ERROR`.",
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"sku\": \"SEM-CHAVE\"\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "response": [],
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('3.4 status 400 Bad Request', function () {",
+                  "  pm.response.to.have.status(400);",
+                  "});",
+                  "",
+                  "pm.test('3.4 detalhe aponta o cabeçalho Idempotency-Key', function () {",
+                  "  const body = pm.response.json();",
+                  "  pm.expect(body.code).to.eql('VALIDATION_ERROR');",
+                  "  pm.expect(body.details).to.be.an('array');",
+                  "  pm.expect(body.details.some(function (detail) {",
+                  "    return detail.field === 'Idempotency-Key';",
+                  "  })).to.be.true;",
+                  "});"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "3.5 Idempotency-Key com espaço (400)",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "Idempotency-Key",
+                "value": "chave com espaco"
+              }
+            ],
+            "url": "{{baseUrl}}/v1/products",
+            "description": "A chave aceita 1–255 caracteres ASCII visíveis (0x21–0x7E), sem espaços; `chave com espaco` retorna 400 `VALIDATION_ERROR`.",
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"sku\": \"CHAVE-ESPACO\"\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "response": [],
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('3.5 status 400 Bad Request', function () {",
+                  "  pm.response.to.have.status(400);",
+                  "});",
+                  "",
+                  "pm.test('3.5 detalhe aponta o cabeçalho Idempotency-Key', function () {",
+                  "  const body = pm.response.json();",
+                  "  pm.expect(body.code).to.eql('VALIDATION_ERROR');",
+                  "  pm.expect(body.details).to.be.an('array');",
+                  "  pm.expect(body.details.some(function (detail) {",
+                  "    return detail.field === 'Idempotency-Key';",
+                  "  })).to.be.true;",
+                  "});"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "3.6 Quantidade zero em entrada (400)",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "Idempotency-Key",
+                "value": "{{$guid}}"
+              }
+            ],
+            "url": "{{baseUrl}}/v1/products/{{productId}}/entries",
+            "description": "A quantidade deve ser um inteiro entre 1 e 2147483647.",
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"quantity\": 0\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "response": [],
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('3.6 status 400 Bad Request', function () {",
+                  "  pm.response.to.have.status(400);",
+                  "});",
+                  "",
+                  "pm.test('3.6 código VALIDATION_ERROR com detalhe do campo quantity', function () {",
+                  "  const body = pm.response.json();",
+                  "  pm.expect(body.code).to.eql('VALIDATION_ERROR');",
+                  "  pm.expect(body.details).to.be.an('array');",
+                  "  pm.expect(body.details.some(function (detail) {",
+                  "    return detail.field === 'quantity' && detail.issue === 'deve ser um inteiro entre 1 e 2147483647';",
+                  "  })).to.be.true;",
+                  "});"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "3.7 Campo desconhecido no corpo (400)",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "Idempotency-Key",
+                "value": "{{$guid}}"
+              }
+            ],
+            "url": "{{baseUrl}}/v1/products/{{productId}}/entries",
+            "description": "Campos desconhecidos são proibidos: `motivo` retorna detalhe `campo desconhecido`.",
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"quantity\": 1,\n  \"motivo\": \"teste\"\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "response": [],
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('3.7 status 400 Bad Request', function () {",
+                  "  pm.response.to.have.status(400);",
+                  "});",
+                  "",
+                  "pm.test('3.7 detalhe aponta campo desconhecido motivo', function () {",
+                  "  const body = pm.response.json();",
+                  "  pm.expect(body.code).to.eql('VALIDATION_ERROR');",
+                  "  pm.expect(body.details).to.be.an('array');",
+                  "  pm.expect(body.details.some(function (detail) {",
+                  "    return detail.field === 'motivo' && detail.issue === 'campo desconhecido';",
+                  "  })).to.be.true;",
+                  "});"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "3.8 Content-Type inválido (415)",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "text/plain"
+              },
+              {
+                "key": "Idempotency-Key",
+                "value": "{{$guid}}"
+              }
+            ],
+            "url": "{{baseUrl}}/v1/products",
+            "description": "Escritas exigem `Content-Type: application/json`; `text/plain` retorna 415 `UNSUPPORTED_MEDIA_TYPE`.",
+            "body": {
+              "mode": "raw",
+              "raw": "{\"sku\": \"CT-INVALIDO\"}",
+              "options": {
+                "raw": {
+                  "language": "text"
+                }
+              }
+            }
+          },
+          "response": [],
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('3.8 status 415 Unsupported Media Type', function () {",
+                  "  pm.response.to.have.status(415);",
+                  "});",
+                  "",
+                  "pm.test('3.8 código UNSUPPORTED_MEDIA_TYPE', function () {",
+                  "  pm.expect(pm.response.json().code).to.eql('UNSUPPORTED_MEDIA_TYPE');",
+                  "});"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "3.9 JSON malformado (400)",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "Idempotency-Key",
+                "value": "{{$guid}}"
+              }
+            ],
+            "url": "{{baseUrl}}/v1/products",
+            "description": "Corpo JSON inválido retorna 400 `VALIDATION_ERROR` com envelope seguro e sem stack.",
+            "body": {
+              "mode": "raw",
+              "raw": "{\"sku\": \"ABC\"",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "response": [],
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('3.9 status 400 Bad Request', function () {",
+                  "  pm.response.to.have.status(400);",
+                  "});",
+                  "",
+                  "pm.test('3.9 código VALIDATION_ERROR', function () {",
+                  "  pm.expect(pm.response.json().code).to.eql('VALIDATION_ERROR');",
+                  "});"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "3.10 Entrada que excede o saldo máximo (422)",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "Idempotency-Key",
+                "value": "{{$guid}}"
+              }
+            ],
+            "url": "{{baseUrl}}/v1/products/{{productId}}/entries",
+            "description": "Requer saldo > 0 (o fluxo anterior deixa 1007). Somar 2147483647 excederia o máximo e retorna 422 `STOCK_LIMIT_EXCEEDED` sem persistir efeito.",
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"quantity\": 2147483647\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "response": [],
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('3.10 status 422 Unprocessable Entity', function () {",
+                  "  pm.response.to.have.status(422);",
+                  "});",
+                  "",
+                  "pm.test('3.10 código STOCK_LIMIT_EXCEEDED', function () {",
+                  "  pm.expect(pm.response.json().code).to.eql('STOCK_LIMIT_EXCEEDED');",
+                  "});",
+                  "",
+                  "pm.test('3.10 primeira execução não é replay', function () {",
+                  "  pm.expect(pm.response.headers.get('Idempotency-Replayed')).to.be.oneOf([null, undefined]);",
+                  "});"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "3.11 UUID inválido na consulta (400)",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": "{{baseUrl}}/v1/products/nao-e-uuid/stock",
+            "description": "`productId` precisa ser UUID; valor inválido retorna 400 `VALIDATION_ERROR`."
+          },
+          "response": [],
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('3.11 status 400 Bad Request', function () {",
+                  "  pm.response.to.have.status(400);",
+                  "});",
+                  "",
+                  "pm.test('3.11 detalhe aponta o campo productId', function () {",
+                  "  const body = pm.response.json();",
+                  "  pm.expect(body.code).to.eql('VALIDATION_ERROR');",
+                  "  pm.expect(body.details).to.be.an('array');",
+                  "  pm.expect(body.details.some(function (detail) {",
+                  "    return detail.field === 'productId';",
+                  "  })).to.be.true;",
+                  "});"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "3.12 Produto inexistente (404)",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": "{{baseUrl}}/v1/products/00000000-0000-4000-8000-000000000000/stock",
+            "description": "UUID válido sem produto correspondente retorna 404 `PRODUCT_NOT_FOUND`."
+          },
+          "response": [],
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('3.12 status 404 Not Found', function () {",
+                  "  pm.response.to.have.status(404);",
+                  "});",
+                  "",
+                  "pm.test('3.12 código PRODUCT_NOT_FOUND', function () {",
+                  "  const body = pm.response.json();",
+                  "  pm.expect(body).to.have.all.keys('code', 'message');",
+                  "  pm.expect(body.code).to.eql('PRODUCT_NOT_FOUND');",
+                  "});"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "3.13 Rota inexistente (404)",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": "{{baseUrl}}/v1/rota-inexistente",
+            "description": "Rota desconhecida retorna 404 com envelope `{ code: \"NOT_FOUND\", message }`."
+          },
+          "response": [],
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('3.13 status 404 Not Found', function () {",
+                  "  pm.response.to.have.status(404);",
+                  "});",
+                  "",
+                  "pm.test('3.13 código NOT_FOUND', function () {",
+                  "  const body = pm.response.json();",
+                  "  pm.expect(body).to.have.all.keys('code', 'message');",
+                  "  pm.expect(body.code).to.eql('NOT_FOUND');",
+                  "});"
+                ]
+              }
+            }
+          ]
+        }
+      ]
+    }
+  ],
+  "event": [
+    {
+      "listen": "test",
+      "script": {
+        "type": "text/javascript",
+        "exec": [
+          "// Asserções comuns a todas as respostas da coleção.",
+          "const UUID_V4 = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;",
+          "",
+          "pm.test('[comum] X-Request-Id é UUID v4', function () {",
+          "  pm.expect(pm.response.headers.get('X-Request-Id')).to.match(UUID_V4);",
+          "});",
+          "",
+          "pm.test('[comum] resposta não vaza stack, SQL ou credenciais', function () {",
+          "  const text = pm.response.text();",
+          "  pm.expect(text).to.not.include('PrismaClient');",
+          "  pm.expect(text).to.not.include('postgres://');",
+          "  pm.expect(text).to.not.include('DATABASE_URL');",
+          "  pm.expect(text).to.not.include('\"stack\"');",
+          "});",
+          "",
+          "if (pm.response.code >= 400) {",
+          "  pm.test('[comum] erro segue o envelope { code, message }', function () {",
+          "    const body = pm.response.json();",
+          "    pm.expect(body).to.be.an('object');",
+          "    pm.expect(body.code).to.be.a('string');",
+          "    pm.expect(body.message).to.be.a('string');",
+          "    pm.expect(body.code.length).to.be.greaterThan(0);",
+          "    pm.expect(body.message.length).to.be.greaterThan(0);",
+          "    pm.expect(body).to.not.have.property('stack');",
+          "  });",
+          "}"
+        ]
+      }
+    }
+  ],
+  "variable": [
+    {
+      "key": "baseUrl",
+      "value": "http://127.0.0.1:3000",
+      "type": "string",
+      "description": "URL base local da API."
+    },
+    {
+      "key": "sku",
+      "value": "",
+      "type": "string",
+      "description": "SKU gerado em 1.1."
+    },
+    {
+      "key": "skuLower",
+      "value": "",
+      "type": "string",
+      "description": "SKU em minúsculas para testar normalização em 3.1."
+    },
+    {
+      "key": "productId",
+      "value": "",
+      "type": "string",
+      "description": "UUID do produto criado em 1.1."
+    },
+    {
+      "key": "createdSku",
+      "value": "",
+      "type": "string",
+      "description": "SKU como retornado pela API em 1.1."
+    },
+    {
+      "key": "createKey",
+      "value": "",
+      "type": "string",
+      "description": "Idempotency-Key da criação (1.1, replay 2.1, conflito 2.2)."
+    },
+    {
+      "key": "createRequestId",
+      "value": "",
+      "type": "string",
+      "description": "X-Request-Id da criação para comparar com o replay."
+    },
+    {
+      "key": "entryKey",
+      "value": "",
+      "type": "string",
+      "description": "Idempotency-Key da entrada (1.3, replay 2.3, conflitos 2.4 e 2.7)."
+    },
+    {
+      "key": "purchaseKey",
+      "value": "",
+      "type": "string",
+      "description": "Idempotency-Key da compra (1.4, replay 2.5, conflito 2.6)."
+    },
+    {
+      "key": "insufficientKey",
+      "value": "",
+      "type": "string",
+      "description": "Idempotency-Key da compra sem saldo (2.8 e replay 2.10)."
+    },
+    {
+      "key": "duplicateKey",
+      "value": "",
+      "type": "string",
+      "description": "Idempotency-Key do SKU duplicado (3.1 e replay 3.2)."
+    }
+  ]
+}

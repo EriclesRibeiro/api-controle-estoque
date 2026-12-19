@@ -1,0 +1,31 @@
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+/// Produto e saldo atual. Não há ledger de movimentações na v1.
+model Product {
+  id            String   @id @db.Uuid
+  sku           String   @db.Text
+  skuNormalized String   @unique @map("sku_normalized") @db.Text
+  stock         Int      @default(0)
+  createdAt     DateTime @default(now()) @map("created_at") @db.Timestamptz(3)
+
+  @@map("products")
+}
+
+/// Resultado persistido de uma escrita idempotente. A chave não expira na v1.
+model IdempotencyRecord {
+  idempotencyKey String    @id @map("idempotency_key") @db.Text
+  operation      String    @db.Text
+  fingerprint    String    @db.Text
+  responseStatus Int?      @map("response_status") @db.SmallInt
+  responseBody   Json?     @map("response_body") @db.JsonB
+  createdAt      DateTime  @default(now()) @map("created_at") @db.Timestamptz(3)
+
+  @@map("idempotency_records")
+}

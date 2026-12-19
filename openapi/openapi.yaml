@@ -1,0 +1,590 @@
+openapi: 3.0.3
+paths:
+  /v1/products:
+    post:
+      description: Cria um produto com saldo inicial zero. O SKU é normalizado (trim e comparação sem caixa) e é único. A escrita exige Idempotency-Key e o resultado (inclusive 409 de SKU existente) é persistido para replay.
+      operationId: CatalogController_createProduct
+      parameters:
+        - name: Idempotency-Key
+          in: header
+          description: Chave opaca, case-sensitive, com 1 a 255 caracteres ASCII visíveis (0x21–0x7E), sem espaços. Obrigatória em escritas.
+          required: true
+          schema:
+            type: string
+            minLength: 1
+            maxLength: 255
+            pattern: ^[\x21-\x7E]+$
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/CreateProductDto"
+      responses:
+        "201":
+          description: Produto criado.
+          headers:
+            X-Request-Id:
+              description: Identificador UUID v4 gerado pela API para a requisição.
+              schema:
+                type: string
+                format: uuid
+            Idempotency-Replayed:
+              description: Presente e igual a true quando a resposta é replay de uma execução anterior.
+              schema:
+                type: string
+                enum:
+                  - "true"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ProductResponseDto"
+        "400":
+          description: Contrato inválido (VALIDATION_ERROR).
+          headers:
+            X-Request-Id:
+              description: Identificador UUID v4 gerado pela API para a requisição.
+              schema:
+                type: string
+                format: uuid
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponseDto"
+        "409":
+          description: SKU já cadastrado (SKU_ALREADY_EXISTS) ou chave reutilizada (IDEMPOTENCY_KEY_REUSED).
+          headers:
+            X-Request-Id:
+              description: Identificador UUID v4 gerado pela API para a requisição.
+              schema:
+                type: string
+                format: uuid
+            Idempotency-Replayed:
+              description: Presente e igual a true quando a resposta é replay de uma execução anterior.
+              schema:
+                type: string
+                enum:
+                  - "true"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponseDto"
+        "415":
+          description: Content-Type diferente de application/json.
+          headers:
+            X-Request-Id:
+              description: Identificador UUID v4 gerado pela API para a requisição.
+              schema:
+                type: string
+                format: uuid
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponseDto"
+        "500":
+          description: Falha inesperada.
+          headers:
+            X-Request-Id:
+              description: Identificador UUID v4 gerado pela API para a requisição.
+              schema:
+                type: string
+                format: uuid
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponseDto"
+        "503":
+          description: Banco indisponível ou timeout; nenhum efeito persistido.
+          headers:
+            X-Request-Id:
+              description: Identificador UUID v4 gerado pela API para a requisição.
+              schema:
+                type: string
+                format: uuid
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponseDto"
+      summary: Criar produto
+      tags:
+        - produtos
+  /v1/products/{productId}/stock:
+    get:
+      description: Retorna o SKU e o saldo atual confirmado do produto.
+      operationId: CatalogController_getStock
+      parameters:
+        - name: productId
+          required: true
+          in: path
+          schema:
+            format: uuid
+            type: string
+      responses:
+        "200":
+          description: Saldo atual.
+          headers:
+            X-Request-Id:
+              description: Identificador UUID v4 gerado pela API para a requisição.
+              schema:
+                type: string
+                format: uuid
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/StockResponseDto"
+        "400":
+          description: UUID inválido (VALIDATION_ERROR).
+          headers:
+            X-Request-Id:
+              description: Identificador UUID v4 gerado pela API para a requisição.
+              schema:
+                type: string
+                format: uuid
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponseDto"
+        "404":
+          description: Produto não encontrado (PRODUCT_NOT_FOUND).
+          headers:
+            X-Request-Id:
+              description: Identificador UUID v4 gerado pela API para a requisição.
+              schema:
+                type: string
+                format: uuid
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponseDto"
+        "500":
+          description: Falha inesperada.
+          headers:
+            X-Request-Id:
+              description: Identificador UUID v4 gerado pela API para a requisição.
+              schema:
+                type: string
+                format: uuid
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponseDto"
+        "503":
+          description: Banco indisponível.
+          headers:
+            X-Request-Id:
+              description: Identificador UUID v4 gerado pela API para a requisição.
+              schema:
+                type: string
+                format: uuid
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponseDto"
+      summary: Consultar saldo
+      tags:
+        - produtos
+  /v1/products/{productId}/entries:
+    post:
+      description: Incrementa o saldo do produto. A quantidade deve ser um inteiro entre 1 e 2147483647 e o saldo não pode exceder 2147483647. A escrita exige Idempotency-Key; sucesso, 404 e 422 são persistidos para replay.
+      operationId: InventoryController_registerEntry
+      parameters:
+        - name: productId
+          required: true
+          in: path
+          description: UUID do produto.
+          schema:
+            format: uuid
+            type: string
+        - name: Idempotency-Key
+          in: header
+          description: Chave opaca, case-sensitive, com 1 a 255 caracteres ASCII visíveis (0x21–0x7E), sem espaços. Obrigatória em escritas.
+          required: true
+          schema:
+            type: string
+            minLength: 1
+            maxLength: 255
+            pattern: ^[\x21-\x7E]+$
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/QuantityDto"
+      responses:
+        "200":
+          description: Entrada registrada e saldo atualizado.
+          headers:
+            X-Request-Id:
+              description: Identificador UUID v4 gerado pela API para a requisição.
+              schema:
+                type: string
+                format: uuid
+            Idempotency-Replayed:
+              description: Presente e igual a true quando a resposta é replay de uma execução anterior.
+              schema:
+                type: string
+                enum:
+                  - "true"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/StockResponseDto"
+        "400":
+          description: Contrato inválido (VALIDATION_ERROR).
+          headers:
+            X-Request-Id:
+              description: Identificador UUID v4 gerado pela API para a requisição.
+              schema:
+                type: string
+                format: uuid
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponseDto"
+        "404":
+          description: Produto não encontrado (PRODUCT_NOT_FOUND), persistido.
+          headers:
+            X-Request-Id:
+              description: Identificador UUID v4 gerado pela API para a requisição.
+              schema:
+                type: string
+                format: uuid
+            Idempotency-Replayed:
+              description: Presente e igual a true quando a resposta é replay de uma execução anterior.
+              schema:
+                type: string
+                enum:
+                  - "true"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponseDto"
+        "409":
+          description: Chave reutilizada com outro conteúdo (IDEMPOTENCY_KEY_REUSED).
+          headers:
+            X-Request-Id:
+              description: Identificador UUID v4 gerado pela API para a requisição.
+              schema:
+                type: string
+                format: uuid
+            Idempotency-Replayed:
+              description: Presente e igual a true quando a resposta é replay de uma execução anterior.
+              schema:
+                type: string
+                enum:
+                  - "true"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponseDto"
+        "415":
+          description: Content-Type diferente de application/json.
+          headers:
+            X-Request-Id:
+              description: Identificador UUID v4 gerado pela API para a requisição.
+              schema:
+                type: string
+                format: uuid
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponseDto"
+        "422":
+          description: Entrada excederia o saldo máximo (STOCK_LIMIT_EXCEEDED), persistido.
+          headers:
+            X-Request-Id:
+              description: Identificador UUID v4 gerado pela API para a requisição.
+              schema:
+                type: string
+                format: uuid
+            Idempotency-Replayed:
+              description: Presente e igual a true quando a resposta é replay de uma execução anterior.
+              schema:
+                type: string
+                enum:
+                  - "true"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponseDto"
+        "500":
+          description: Falha inesperada.
+          headers:
+            X-Request-Id:
+              description: Identificador UUID v4 gerado pela API para a requisição.
+              schema:
+                type: string
+                format: uuid
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponseDto"
+        "503":
+          description: Banco indisponível ou timeout; nenhum efeito persistido.
+          headers:
+            X-Request-Id:
+              description: Identificador UUID v4 gerado pela API para a requisição.
+              schema:
+                type: string
+                format: uuid
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponseDto"
+      summary: Registrar entrada de estoque
+      tags:
+        - estoque
+  /v1/products/{productId}/purchases:
+    post:
+      description: Reduz o saldo somente quando há saldo suficiente, de forma atômica e transacional com o registro idempotente. A compra limita-se à baixa de estoque; não há pagamento, cliente, pedido ou expedição.
+      operationId: InventoryController_registerPurchase
+      parameters:
+        - name: productId
+          required: true
+          in: path
+          description: UUID do produto.
+          schema:
+            format: uuid
+            type: string
+        - name: Idempotency-Key
+          in: header
+          description: Chave opaca, case-sensitive, com 1 a 255 caracteres ASCII visíveis (0x21–0x7E), sem espaços. Obrigatória em escritas.
+          required: true
+          schema:
+            type: string
+            minLength: 1
+            maxLength: 255
+            pattern: ^[\x21-\x7E]+$
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/QuantityDto"
+      responses:
+        "200":
+          description: Compra registrada e saldo atualizado.
+          headers:
+            X-Request-Id:
+              description: Identificador UUID v4 gerado pela API para a requisição.
+              schema:
+                type: string
+                format: uuid
+            Idempotency-Replayed:
+              description: Presente e igual a true quando a resposta é replay de uma execução anterior.
+              schema:
+                type: string
+                enum:
+                  - "true"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/StockResponseDto"
+        "400":
+          description: Contrato inválido (VALIDATION_ERROR).
+          headers:
+            X-Request-Id:
+              description: Identificador UUID v4 gerado pela API para a requisição.
+              schema:
+                type: string
+                format: uuid
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponseDto"
+        "404":
+          description: Produto não encontrado (PRODUCT_NOT_FOUND), persistido.
+          headers:
+            X-Request-Id:
+              description: Identificador UUID v4 gerado pela API para a requisição.
+              schema:
+                type: string
+                format: uuid
+            Idempotency-Replayed:
+              description: Presente e igual a true quando a resposta é replay de uma execução anterior.
+              schema:
+                type: string
+                enum:
+                  - "true"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponseDto"
+        "409":
+          description: Chave reutilizada com outro conteúdo (IDEMPOTENCY_KEY_REUSED).
+          headers:
+            X-Request-Id:
+              description: Identificador UUID v4 gerado pela API para a requisição.
+              schema:
+                type: string
+                format: uuid
+            Idempotency-Replayed:
+              description: Presente e igual a true quando a resposta é replay de uma execução anterior.
+              schema:
+                type: string
+                enum:
+                  - "true"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponseDto"
+        "415":
+          description: Content-Type diferente de application/json.
+          headers:
+            X-Request-Id:
+              description: Identificador UUID v4 gerado pela API para a requisição.
+              schema:
+                type: string
+                format: uuid
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponseDto"
+        "422":
+          description: Saldo insuficiente (INSUFFICIENT_STOCK), persistido.
+          headers:
+            X-Request-Id:
+              description: Identificador UUID v4 gerado pela API para a requisição.
+              schema:
+                type: string
+                format: uuid
+            Idempotency-Replayed:
+              description: Presente e igual a true quando a resposta é replay de uma execução anterior.
+              schema:
+                type: string
+                enum:
+                  - "true"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponseDto"
+        "500":
+          description: Falha inesperada.
+          headers:
+            X-Request-Id:
+              description: Identificador UUID v4 gerado pela API para a requisição.
+              schema:
+                type: string
+                format: uuid
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponseDto"
+        "503":
+          description: Banco indisponível ou timeout; nenhum efeito persistido.
+          headers:
+            X-Request-Id:
+              description: Identificador UUID v4 gerado pela API para a requisição.
+              schema:
+                type: string
+                format: uuid
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponseDto"
+      summary: Registrar compra com baixa de estoque
+      tags:
+        - estoque
+info:
+  title: API de Controle de Estoque
+  description: API local para demonstração de idempotência e consistência de estoque sob concorrência. Uso estritamente local; sem autenticação na v1.
+  version: 1.0.0
+  contact: {}
+tags:
+  - name: produtos
+    description: Catálogo, criação de produto e consulta de saldo
+  - name: estoque
+    description: Entrada de estoque e compra com baixa condicional
+servers:
+  - url: http://127.0.0.1:3000
+components:
+  schemas:
+    CreateProductDto:
+      type: object
+      properties:
+        sku:
+          type: string
+          example: ABC-123
+          description: SKU do produto. Espaços externos são removidos; a comparação ignora maiúsculas/minúsculas. Deve ter de 1 a 100 caracteres após o trim e não pode conter caracteres de controle.
+      required:
+        - sku
+    ProductResponseDto:
+      type: object
+      properties:
+        id:
+          type: string
+          format: uuid
+          example: 0c6b2f1e-6a0e-4e1e-9a55-3e9d2a1b7c10
+        sku:
+          type: string
+          example: ABC-123
+        stock:
+          type: integer
+          example: 0
+          minimum: 0
+        createdAt:
+          type: string
+          format: date-time
+          example: 2026-12-19T15:04:05.123Z
+      required:
+        - id
+        - sku
+        - stock
+        - createdAt
+    ErrorDetailDto:
+      type: object
+      properties:
+        field:
+          type: string
+          example: quantity
+        issue:
+          type: string
+          example: deve ser um inteiro entre 1 e 2147483647
+      required:
+        - field
+        - issue
+    ErrorResponseDto:
+      type: object
+      properties:
+        code:
+          type: string
+          example: VALIDATION_ERROR
+        message:
+          type: string
+          example: A requisição contém campos inválidos.
+        details:
+          type: array
+          items:
+            $ref: "#/components/schemas/ErrorDetailDto"
+      required:
+        - code
+        - message
+    StockResponseDto:
+      type: object
+      properties:
+        productId:
+          type: string
+          format: uuid
+          example: 0c6b2f1e-6a0e-4e1e-9a55-3e9d2a1b7c10
+        sku:
+          type: string
+          example: ABC-123
+        stock:
+          type: integer
+          example: 12
+          minimum: 0
+      required:
+        - productId
+        - sku
+        - stock
+    QuantityDto:
+      type: object
+      properties:
+        quantity:
+          type: integer
+          minimum: 1
+          maximum: 2147483647
+          example: 10
+          description: Quantidade inteira positiva entre 1 e 2147483647.
+      required:
+        - quantity

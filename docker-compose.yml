@@ -1,0 +1,37 @@
+services:
+  db:
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-estoque}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-estoque_local}
+      POSTGRES_DB: ${POSTGRES_DB:-estoque}
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U \"$${POSTGRES_USER}\" -d \"$${POSTGRES_DB}\""]
+      interval: 5s
+      timeout: 5s
+      retries: 12
+    # Sem `ports`: o banco não é publicado no host; só a API o acessa pela rede do Compose.
+
+  api:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    depends_on:
+      db:
+        condition: service_healthy
+    environment:
+      NODE_ENV: ${NODE_ENV:-development}
+      HOST: 0.0.0.0
+      PORT: 3000
+      DATABASE_URL: postgresql://${POSTGRES_USER:-estoque}:${POSTGRES_PASSWORD:-estoque_local}@db:5432/${POSTGRES_DB:-estoque}?schema=public
+      DATABASE_TX_TIMEOUT_MS: ${DATABASE_TX_TIMEOUT_MS:-5000}
+      DATABASE_TX_MAX_WAIT_MS: ${DATABASE_TX_MAX_WAIT_MS:-2000}
+      LOG_LEVEL: ${LOG_LEVEL:-info}
+      DOCS_ENABLED: ${DOCS_ENABLED:-true}
+    ports:
+      - "127.0.0.1:${API_PORT:-3000}:3000"
+
+volumes:
+  postgres_data:
